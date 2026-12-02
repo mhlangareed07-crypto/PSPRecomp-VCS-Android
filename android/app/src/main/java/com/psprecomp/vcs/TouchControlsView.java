@@ -2,8 +2,6 @@ package com.psprecomp.vcs;
 
 import android.content.Context;
 import android.content.SharedPreferences;
-import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.DashPathEffect;
 import android.graphics.Paint;
@@ -15,13 +13,6 @@ import android.view.DisplayCutout;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowInsets;
-
-import java.io.IOException;
-import java.io.InputStream;
-import java.util.HashMap;
-import java.util.HashSet;
-import java.util.Map;
-import java.util.Set;
 
 /**
  * On-screen PSP pad for Vice City Stories.
@@ -68,9 +59,11 @@ final class TouchControlsView extends View {
 
     // Groups move and scale as one unit in the editor.
     private static final int G_STICK = 0, G_DPAD = 1, G_FACE = 2, G_L = 3, G_R = 4,
-            G_SELECT = 5, G_START = 6, G_CAMERA = 7, G_COUNT = 8;
-    private static final String[] GROUP_KEYS = {"stick", "dpad", "face", "l", "r", "select", "start", "camera"};
+            G_SELECT = 5, G_START = 6, G_CAMERA = 7, G_SKIP = 8, G_COUNT = 9;
+    private static final String[] GROUP_KEYS = {"stick", "dpad", "face", "l", "r", "select", "start", "camera", "skip"};
     private static final float MIN_SCALE = 0.6f, MAX_SCALE = 1.8f, SCALE_STEP = 0.1f;
+    // Per-group opacity multiplier on top of the built-in translucency.
+    private static final float MIN_ALPHA = 0.2f, MAX_ALPHA = 1.0f, ALPHA_STEP = 0.1f;
 
     private static final class Control {
         final int mask;          // PSP bit, or 0 for the settings button
@@ -134,6 +127,9 @@ final class TouchControlsView extends View {
     private final Control dpadRight = new Control(PSP_RIGHT, SHAPE_CIRCLE, GLYPH_ARROW, null, COLOR_NEUTRAL, true, G_DPAD);
     private final Control dpadDown = new Control(PSP_DOWN, SHAPE_CIRCLE, GLYPH_ARROW, null, COLOR_NEUTRAL, true, G_DPAD);
     private final Control dpadLeft = new Control(PSP_LEFT, SHAPE_CIRCLE, GLYPH_ARROW, null, COLOR_NEUTRAL, true, G_DPAD);
+    // Small arrow on the right edge: START, which skips cutscenes. Always visible (the engine
+    // does not expose cutscene state), so it is dimmer than the main buttons.
+    private final Control skip = new Control(PSP_START, SHAPE_CIRCLE, GLYPH_ARROW, null, COLOR_NEUTRAL, false, G_SKIP);
     private final Control settings = new Control(0, SHAPE_CIRCLE, GLYPH_GEAR, null, COLOR_NEUTRAL, false, -1);
     private final Control saveState = new Control(0, SHAPE_CIRCLE, GLYPH_DISK, null, COLOR_NEUTRAL, false, -1);
     {
@@ -141,10 +137,11 @@ final class TouchControlsView extends View {
         dpadRight.arrowDirection = 1;
         dpadDown.arrowDirection = 2;
         dpadLeft.arrowDirection = 3;
+        skip.arrowDirection = 1;
     }
     private final Control[] controls = {
         triangle, circle, cross, square, shoulderL, shoulderR, select, start,
-        dpadUp, dpadRight, dpadDown, dpadLeft, settings, saveState,
+        dpadUp, dpadRight, dpadDown, dpadLeft, skip, settings, saveState,
     };
 
     // Analog stick.
@@ -174,6 +171,8 @@ final class TouchControlsView extends View {
     private final float[] groupDx = new float[G_COUNT];
     private final float[] groupDy = new float[G_COUNT];
     private final float[] groupScale = new float[G_COUNT];
+    private final float[] groupAlpha = new float[G_COUNT];
+    private float fade = 1f; // opacity of the group being drawn
     private final RectF[] groupBounds = new RectF[G_COUNT];
     private final SharedPreferences prefs;
 
@@ -187,89 +186,10 @@ final class TouchControlsView extends View {
     private int dragPointer = -1;
     private float dragLastX, dragLastY;
     private final RectF editShrink = new RectF(), editGrow = new RectF(),
-            editReset = new RectF(), editDone = new RectF();
+            editReset = new RectF(), editDone = new RectF(),
+            editAlphaDown = new RectF(), editAlphaUp = new RectF();
 
     private final Listener listener;
-
-    // --- Button theme ----------------------------------------------------------------------
-    // Per-game artwork in assets/buttons (src/vcs or src/lcs), one PNG per action
-    // and a "_pressed" twin. The buttons show the action they do *now*: on foot,
-    // driving, or aiming. Anything without artwork is drawn as before.
-    private static final int CONTEXT_FOOT = 0, CONTEXT_VEHICLE = 1;
-    private int actionContext = CONTEXT_FOOT;
-    private final Map<String, Bitmap> themeCache = new HashMap<>();
-    private final Set<String> themeMissing = new HashSet<>();
-    private final Paint bitmapPaint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.ANTI_ALIAS_FLAG);
-    private final RectF bitmapRect = new RectF();
-
-    /** Driving or on foot, from the game (MainActivity polls the native side). */
-    void setInVehicle(boolean inVehicle) {
-        int next = inVehicle ? CONTEXT_VEHICLE : CONTEXT_FOOT;
-        if (next == actionContext) return;
-        actionContext = next;
-        invalidate();
-    }
-
-    /** The artwork for what this control does in the current context, or null. */
-    private String themeName(Control c) {
-        boolean vehicle = actionContext == CONTEXT_VEHICLE;
-        boolean aiming = !vehicle && shoulderR.pressed;
-        if (c == cross) return vehicle ? "veh_accelerate" : "act_sprint";
-        if (c == square) return vehicle ? "veh_brake" : "act_jump";
-        if (c == circle) return vehicle ? "veh_driveby" : aiming ? "aim_fire" : "act_attack";
-        if (c == triangle) return vehicle ? "veh_exit" : "act_enter_vehicle";
-        if (c == shoulderL) return vehicle ? "veh_horn" : "act_look_behind";
-        if (c == shoulderR) return vehicle ? "veh_handbrake" : "act_aim";
-        if (c == dpadUp) return vehicle ? "veh_mission" : "act_talk";
-        if (c == dpadDown) return vehicle ? null : "act_crouch";
-        if (c == dpadLeft) return vehicle ? "veh_radio_prev" : "act_weapon_prev";
-        if (c == dpadRight) return vehicle ? "veh_radio_next" : "act_weapon_next";
-        if (c == select) return "sys_map";
-        if (c == start) return "sys_pause";
-        if (c == settings) return "sys_settings";
-        if (c == saveState) return "sys_savestate";
-        return null;
-    }
-
-    /**
-     * The named artwork decoded no larger than needed for `sizePx` (the 384 px
-     * sources at full size would be ~40 MB of bitmaps for the whole set).
-     */
-    private Bitmap themeBitmap(String name, float sizePx) {
-        if (name == null || themeMissing.contains(name)) return null;
-        Bitmap cached = themeCache.get(name);
-        if (cached != null && cached.getWidth() >= sizePx * 0.9f) return cached;
-        String path = "buttons/" + name + ".png";
-        try (InputStream probe = getContext().getAssets().open(path)) {
-            BitmapFactory.Options bounds = new BitmapFactory.Options();
-            bounds.inJustDecodeBounds = true;
-            BitmapFactory.decodeStream(probe, null, bounds);
-            int sample = 1;
-            while (bounds.outWidth / (sample * 2) >= sizePx) sample *= 2;
-            BitmapFactory.Options decode = new BitmapFactory.Options();
-            decode.inSampleSize = sample;
-            try (InputStream in = getContext().getAssets().open(path)) {
-                Bitmap bitmap = BitmapFactory.decodeStream(in, null, decode);
-                if (bitmap == null) { themeMissing.add(name); return null; }
-                if (cached != null) cached.recycle();
-                themeCache.put(name, bitmap);
-                return bitmap;
-            }
-        } catch (IOException e) {
-            themeMissing.add(name);
-            return null;
-        }
-    }
-
-    /** Draws the artwork square and centred on (cx, cy); false if there is none. */
-    private boolean drawTheme(Canvas canvas, String name, float cx, float cy, float size) {
-        Bitmap bitmap = themeBitmap(name, size);
-        if (bitmap == null) return false;
-        bitmapRect.set(cx - size / 2f, cy - size / 2f, cx + size / 2f, cy + size / 2f);
-        canvas.drawBitmap(bitmap, null, bitmapRect, bitmapPaint);
-        return true;
-    }
-
     private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -286,6 +206,7 @@ final class TouchControlsView extends View {
             groupDx[g] = prefs.getFloat(GROUP_KEYS[g] + "_dx", 0f);
             groupDy[g] = prefs.getFloat(GROUP_KEYS[g] + "_dy", 0f);
             groupScale[g] = clampScale(prefs.getFloat(GROUP_KEYS[g] + "_scale", 1f));
+            groupAlpha[g] = clampAlpha(prefs.getFloat(GROUP_KEYS[g] + "_alpha", 1f));
         }
         stroke.setStyle(Paint.Style.STROKE);
         text.setTextAlign(Paint.Align.CENTER);
@@ -298,6 +219,27 @@ final class TouchControlsView extends View {
 
     private static float clampScale(float scale) {
         return Math.max(MIN_SCALE, Math.min(MAX_SCALE, scale));
+    }
+
+    private static float clampAlpha(float alpha) {
+        return Math.max(MIN_ALPHA, Math.min(MAX_ALPHA, alpha));
+    }
+
+    /** Scales the paint's current alpha by the opacity of the group being drawn. */
+    private void applyFade(Paint paint) {
+        if (fade < 1f) paint.setAlpha(Math.round(paint.getAlpha() * fade));
+    }
+
+    // A lost window focus (notification shade, dialog, app switch) or detach can swallow the
+    // ACTION_UP of a held finger; release everything so no input is left stuck.
+    @Override public void onWindowFocusChanged(boolean hasWindowFocus) {
+        super.onWindowFocusChanged(hasWindowFocus);
+        if (!hasWindowFocus) releaseAll();
+    }
+
+    @Override protected void onDetachedFromWindow() {
+        releaseAll();
+        super.onDetachedFromWindow();
     }
 
     private void applyCutout(WindowInsets insets) {
@@ -400,7 +342,13 @@ final class TouchControlsView extends View {
         placeCircle(saveState, cx + gap + pillW + margin * 0.8f + gearR, pillY + pillH / 2f, gearR);
         saveState.hitMargin = margin * 0.3f;
 
+        // Skip-cutscene arrow: right edge, above the face buttons, clear of the R shoulder.
+        float skipR = unit * 0.05f;
+        placeCircle(skip, right - margin - skipR, top + (bottom - top) * 0.40f, skipR);
+        skip.hitMargin = skipR * 0.35f;
+
         // The player's customisation, on top of the defaults.
+        transformGroup(G_SKIP, skip.bounds.centerX(), skip.bounds.centerY(), w, h);
         transformGroup(G_FACE, faceCx, faceCy, w, h);
         transformGroup(G_DPAD, padCx, padCy, w, h);
         transformGroup(G_L, shoulderL.bounds.centerX(), shoulderL.bounds.centerY(), w, h);
@@ -447,13 +395,12 @@ final class TouchControlsView extends View {
         }
 
         // Editor toolbar, centre of the screen.
-        float bw = unit * 0.20f, bh = unit * 0.11f, bgap = unit * 0.03f;
-        float total = bw * 4f + bgap * 3f;
+        float bw = unit * 0.15f, bh = unit * 0.11f, bgap = unit * 0.025f;
+        float total = bw * 6f + bgap * 5f;
         float x0 = cx - total / 2f, y0 = (top + bottom) / 2f - bh / 2f;
-        editShrink.set(x0, y0, x0 + bw, y0 + bh);
-        editGrow.set(x0 + (bw + bgap), y0, x0 + (bw + bgap) + bw, y0 + bh);
-        editReset.set(x0 + 2f * (bw + bgap), y0, x0 + 2f * (bw + bgap) + bw, y0 + bh);
-        editDone.set(x0 + 3f * (bw + bgap), y0, x0 + 3f * (bw + bgap) + bw, y0 + bh);
+        RectF[] bar = {editShrink, editGrow, editAlphaDown, editAlphaUp, editReset, editDone};
+        for (int i = 0; i < bar.length; ++i)
+            bar[i].set(x0 + i * (bw + bgap), y0, x0 + i * (bw + bgap) + bw, y0 + bh);
     }
 
     // --- Editor ----------------------------------------------------------------------------
@@ -484,8 +431,9 @@ final class TouchControlsView extends View {
         for (int g = 0; g < G_COUNT; ++g) {
             groupDx[g] = groupDy[g] = 0f;
             groupScale[g] = 1f;
+            groupAlpha[g] = 1f;
             editor.remove(GROUP_KEYS[g] + "_dx").remove(GROUP_KEYS[g] + "_dy")
-                  .remove(GROUP_KEYS[g] + "_scale");
+                  .remove(GROUP_KEYS[g] + "_scale").remove(GROUP_KEYS[g] + "_alpha");
         }
         editor.apply();
         layoutControls(getWidth(), getHeight());
@@ -497,6 +445,7 @@ final class TouchControlsView extends View {
             .putFloat(GROUP_KEYS[g] + "_dx", groupDx[g])
             .putFloat(GROUP_KEYS[g] + "_dy", groupDy[g])
             .putFloat(GROUP_KEYS[g] + "_scale", groupScale[g])
+            .putFloat(GROUP_KEYS[g] + "_alpha", groupAlpha[g])
             .apply();
     }
 
@@ -526,6 +475,12 @@ final class TouchControlsView extends View {
                     groupScale[selectedGroup] = clampScale(groupScale[selectedGroup] + delta);
                     saveGroup(selectedGroup);
                     layoutControls(getWidth(), getHeight());
+                    break;
+                }
+                if (editAlphaDown.contains(x, y) || editAlphaUp.contains(x, y)) {
+                    float delta = editAlphaUp.contains(x, y) ? ALPHA_STEP : -ALPHA_STEP;
+                    groupAlpha[selectedGroup] = clampAlpha(groupAlpha[selectedGroup] + delta);
+                    saveGroup(selectedGroup);
                     break;
                 }
                 if (editReset.contains(x, y)) { resetLayout(); break; }
@@ -793,6 +748,7 @@ final class TouchControlsView extends View {
             if (editMode && (c == settings || c == saveState)) continue;
             drawControl(canvas, c);
         }
+        fade = 1f;
         if (editMode) drawEditor(canvas);
     }
 
@@ -810,12 +766,14 @@ final class TouchControlsView extends View {
 
         drawToolbarButton(canvas, editShrink, "−", false);
         drawToolbarButton(canvas, editGrow, "+", false);
+        drawToolbarButton(canvas, editAlphaDown, "Opac −", false);
+        drawToolbarButton(canvas, editAlphaUp, "Opac +", false);
         drawToolbarButton(canvas, editReset, "Restablecer", false);
         drawToolbarButton(canvas, editDone, "Listo", true);
 
         text.setColor(0xFFFFFFFF);
         text.setTextSize(getHeight() * 0.035f);
-        canvas.drawText("Arrastra un control para moverlo. − / + cambian el tamaño del seleccionado.",
+        canvas.drawText("Arrastra un control para moverlo. − / + cambian el tamaño y Opac − / + la opacidad del seleccionado.",
             (editShrink.left + editDone.right) / 2f, editShrink.top - getHeight() * 0.04f, text);
     }
 
@@ -833,21 +791,18 @@ final class TouchControlsView extends View {
     }
 
     private void drawStick(Canvas canvas) {
-        boolean themedStick = drawTheme(canvas, "stick_base", stickBase.x, stickBase.y, stickRadius * 2f);
-        if (themedStick)
-            drawTheme(canvas, "stick_knob", stickKnob.x, stickKnob.y, knobRadius * 2f);
-        else
-            drawStick(canvas, stickBase, stickKnob, stickRadius, knobRadius, stickPointer != -1);
-        if (drawTheme(canvas, "camera_base", camBase.x, camBase.y, camRadius * 2f) &&
-            drawTheme(canvas, "camera_knob", camKnob.x, camKnob.y, camKnobRadius * 2f))
-            return;   // the knob artwork carries its own mark
+        fade = groupAlpha[G_STICK];
+        drawStick(canvas, stickBase, stickKnob, stickRadius, knobRadius, stickPointer != -1);
+        fade = groupAlpha[G_CAMERA];
         drawStick(canvas, camBase, camKnob, camRadius, camKnobRadius, camPointer != -1);
         // Eye mark on the right stick's knob, so the two sticks read apart.
         stroke.setColor(0x99000000);
+        applyFade(stroke);
         stroke.setStrokeWidth(Math.max(2f, camKnobRadius * 0.10f));
         float r = camKnobRadius * 0.42f;
         canvas.drawOval(camKnob.x - r, camKnob.y - r * 0.62f, camKnob.x + r, camKnob.y + r * 0.62f, stroke);
         fill.setColor(0x99000000);
+        applyFade(fill);
         canvas.drawCircle(camKnob.x, camKnob.y, r * 0.30f, fill);
     }
 
@@ -855,17 +810,22 @@ final class TouchControlsView extends View {
                            float knobRadius, boolean active) {
         fill.setStyle(Paint.Style.FILL);
         fill.setColor(0x401C1C22);
+        applyFade(fill);
         canvas.drawCircle(stickBase.x, stickBase.y, stickRadius, fill);
         stroke.setColor(active ? 0xCCFFFFFF : 0x77FFFFFF);
+        applyFade(stroke);
         stroke.setStrokeWidth(Math.max(3f, stickRadius * 0.035f));
         canvas.drawCircle(stickBase.x, stickBase.y, stickRadius, stroke);
         // Dead-zone ring, so the neutral spot is visible.
         stroke.setColor(0x33FFFFFF);
+        applyFade(stroke);
         stroke.setStrokeWidth(Math.max(2f, stickRadius * 0.02f));
         canvas.drawCircle(stickBase.x, stickBase.y, stickRadius * DEAD_ZONE + knobRadius * 0.2f, stroke);
         fill.setColor(active ? 0xE6F2F2F7 : 0xB3D8D8E0);
+        applyFade(fill);
         canvas.drawCircle(stickKnob.x, stickKnob.y, knobRadius, fill);
         stroke.setColor(0x55000000);
+        applyFade(stroke);
         stroke.setStrokeWidth(Math.max(2f, knobRadius * 0.06f));
         canvas.drawCircle(stickKnob.x, stickKnob.y, knobRadius, stroke);
     }
@@ -873,15 +833,7 @@ final class TouchControlsView extends View {
     private void drawControl(Canvas canvas, Control c) {
         RectF r = c.bounds;
         if (r.isEmpty()) return;
-        String theme = themeName(c);
-        if (theme != null) {
-            // Round artwork: as big as the control's short side allows, a little
-            // more for the wide shoulder/pill hit areas so the icon reads.
-            float size = Math.min(r.width(), r.height()) * (c.shape == SHAPE_CIRCLE ? 1.0f : 1.25f);
-            if (drawTheme(canvas, c.pressed ? theme + "_pressed" : theme, r.centerX(), r.centerY(), size) ||
-                (c.pressed && drawTheme(canvas, theme, r.centerX(), r.centerY(), size)))
-                return;
-        }
+        fade = c.group >= 0 ? groupAlpha[c.group] : 1f;
         float ring = Math.max(3f, Math.min(r.width(), r.height()) * 0.065f);
         boolean face = c.glyph >= GLYPH_CROSS && c.glyph <= GLYPH_TRIANGLE;
 
@@ -889,9 +841,11 @@ final class TouchControlsView extends View {
         fill.setStyle(Paint.Style.FILL);
         fill.setColor(c.pressed ? (face ? c.accent : 0xFFF2F2F7) : 0xFF1C1C22);
         fill.setAlpha(c.pressed ? 225 : 150);
+        applyFade(fill);
         stroke.setStrokeWidth(ring);
         stroke.setColor(face ? c.accent : 0xFFFFFFFF);
         stroke.setAlpha(face ? 235 : 150);
+        applyFade(stroke);
         RectF body = new RectF(r);
         body.inset(ring / 2f, ring / 2f);
         switch (c.shape) {
@@ -934,6 +888,7 @@ final class TouchControlsView extends View {
                 break;
             default:
                 text.setColor(glyphColor);
+                applyFade(text);
                 text.setTextSize(c.shape == SHAPE_SHOULDER ? r.height() * 0.52f : r.height() * 0.42f);
                 canvas.drawText(c.label, cx, cy - (text.descent() + text.ascent()) / 2f, text);
                 break;
@@ -945,6 +900,7 @@ final class TouchControlsView extends View {
                               int color, float ring) {
         stroke.setColor(color);
         stroke.setAlpha(255);
+        applyFade(stroke);
         stroke.setStrokeWidth(Math.max(4f, ring * 1.15f));
         stroke.setStrokeCap(Paint.Cap.ROUND);
         stroke.setStrokeJoin(Paint.Join.ROUND);
@@ -976,6 +932,7 @@ final class TouchControlsView extends View {
     private void drawArrow(Canvas canvas, int direction, float cx, float cy, float size, int color) {
         fill.setStyle(Paint.Style.FILL);
         fill.setColor(color);
+        applyFade(fill);
         float h = size / 2f;
         path.reset();
         path.moveTo(0f, -h);
@@ -992,6 +949,7 @@ final class TouchControlsView extends View {
     /** A floppy disk: the universal "save" sign. */
     private void drawDisk(Canvas canvas, float cx, float cy, float h, int color, float ring) {
         stroke.setColor(color);
+        applyFade(stroke);
         stroke.setStrokeWidth(Math.max(3f, ring));
         stroke.setStrokeJoin(Paint.Join.ROUND);
         path.reset();
@@ -1010,6 +968,7 @@ final class TouchControlsView extends View {
 
     private void drawGear(Canvas canvas, float cx, float cy, float radius, int color, float ring) {
         stroke.setColor(color);
+        applyFade(stroke);
         stroke.setStrokeWidth(Math.max(3f, ring));
         canvas.drawCircle(cx, cy, radius * 0.55f, stroke);
         stroke.setStrokeCap(Paint.Cap.ROUND);
@@ -1022,3 +981,5 @@ final class TouchControlsView extends View {
         stroke.setStrokeCap(Paint.Cap.BUTT);
     }
 }
+
+
